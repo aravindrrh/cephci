@@ -111,7 +111,9 @@ hyphens are not valid in Python import paths.
 | `trim_enable` / `trim_disable` | `nfsAdmin/TrimEnableDisable` |
 | `trim_call` | `nfsAdmin/TrimCall` |
 | `trim_status` | `nfsAdmin/TrimStatus` |
-| `add_export` / `update_export` | Fail on error `message` without `success`; verify ShowExports / DisplayExport |
+| `add_export` / `update_export` | `export_expression` = `EXPORT(Export_Id=<id>)` (bare `EXPORT` → Invalid argument, IBMCEPH-22737); live FSAL creds; `update_export` restores RW + write-probe in shared suite |
+| `remove_client` | Unmount target IP first; retries on `busy`; default `prep_add_client: true` (Add→Remove only — set `false` to remove a pre-existing entry) |
+| `reread_config` | Retries transient gRPC `Unavailable` / EOF only |
 | `show_clients_and_sessions` | Reject blank `session_ids` (`["",""]`) |
 | `show_cluster_members` | `ClusterMembers/ShowClusterMembers` |
 | `set_cluster_members` | `ClusterMembers/SetClusterMembers` then Show; asserts members present |
@@ -133,7 +135,7 @@ setup_nfs_cluster: false
 cleanup_nfs_cluster: false
 ```
 
-Cases that add temporary exports (e.g. `add_export`) remove only those extras; `update_export` restores `Access_Type=RW` afterward so later cases keep a writable mount.
+Cases that add temporary exports (e.g. `add_export`) remove only those extras; shared-suite cleanup **fails the case** if tracked export IDs remain in ShowExports. `update_export` restores `Access_Type=RW` and write-probes the primary mount so later ClientMgr mounts are not stuck RO. Additional mounts are tracked before the writable probe so a failed `touch` still unmounts (avoids RemoveClient `busy`).
 
 **Deferred:** full ExportStats / ClientStats RPC matrix (beyond smoke).
 
@@ -215,8 +217,8 @@ config:
 ## Open items
 
 - [ ] Published gRPC NFS container image tag for Jenkins
-- [ ] Harden `AddExport` / `UpdateExport` with real CEPH FSAL credentials from the live export
-  (configs are staged under the bind-mounted ``etc/ganesha`` path)
+- [x] Harden `AddExport` / `UpdateExport` with real CEPH FSAL credentials from the live export
+  (``ceph nfs export info`` + ``ceph auth get``; configs staged under bind-mounted ``etc/ganesha``)
 - [ ] Optional `require_all_services: true` once the full-proto image is standard
 - [ ] Full ExportStats / ClientStats matrix (deferred)
 - [ ] `ShutdownGanesha` isolated job (intentionally skipped)

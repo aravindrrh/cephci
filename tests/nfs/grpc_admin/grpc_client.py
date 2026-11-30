@@ -666,11 +666,16 @@ def add_export(
     client_node,
     target,
     file_path,
-    export_expression="EXPORT",
+    export_expression,
     plaintext=True,
     tls_paths=None,
 ):
-    """Call ExportService.AddExport; return (ok, raw)."""
+    """Call ExportService.AddExport; return (ok, raw).
+
+    ``export_expression`` must select the EXPORT node, e.g.
+    ``EXPORT(Export_Id=14)``. Bare ``EXPORT`` returns Invalid argument
+    (IBMCEPH-22737).
+    """
     method = "exportService.ExportService/AddExport"
     data = json.dumps({"file_path": file_path, "export_expression": export_expression})
     ok, out, err = invoke_grpc_method(
@@ -719,11 +724,16 @@ def update_export(
     client_node,
     target,
     file_path,
-    export_expression="EXPORT",
+    export_expression,
     plaintext=True,
     tls_paths=None,
 ):
-    """Call ExportService.UpdateExport; return (ok, raw)."""
+    """Call ExportService.UpdateExport; return (ok, raw).
+
+    ``export_expression`` must select the EXPORT node, e.g.
+    ``EXPORT(Export_Id=14)``. Bare ``EXPORT`` returns Invalid argument
+    (IBMCEPH-22737).
+    """
     method = "exportService.ExportService/UpdateExport"
     data = json.dumps({"file_path": file_path, "export_expression": export_expression})
     ok, out, err = invoke_grpc_method(
@@ -1373,8 +1383,17 @@ def ensure_subvolume_group(client, fs_name, group="ganeshagroup", ceph_cluster=N
 
 
 def first_export_id(exports):
-    """Return the first export_id from a ShowExports list, or None."""
-    if not exports:
-        return None
-    entry = exports[0]
-    return entry.get("exportId", entry.get("export_id"))
+    """Return the first non-empty export_id from a ShowExports list, or None.
+
+    Skips entries that omit ``export_id`` (e.g. root ``/`` listed first).
+    Does not prefer a specific pseudo path — callers that need ``/export_0``
+    should match on ``pseudo_path`` themselves.
+    """
+    for entry in exports or []:
+        if not isinstance(entry, dict):
+            continue
+        export_id = entry.get("exportId", entry.get("export_id"))
+        if export_id is None or export_id == "":
+            continue
+        return export_id
+    return None

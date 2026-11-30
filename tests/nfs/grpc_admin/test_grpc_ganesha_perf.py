@@ -10,6 +10,8 @@ from shlex import quote
 
 from cli.ceph.ceph import Ceph
 from cli.exceptions import ConfigError, OperationFailedError
+from cli.utilities.filesys import Unmount
+
 from tests.nfs.grpc_admin.grpc_client import (
     DEFAULT_GRPC_PORT,
     ensure_subvolume_group,
@@ -52,9 +54,14 @@ def _percentile(samples, pct):
 def _mount_extra_clients(
     clients, nfs_server, nfs_mount, nfs_export, nfs_version, nfs_port
 ):
-    """Mount NFS on additional clients to increase ShowClients cardinality."""
+    """Mount NFS on additional clients; return list of mounted client nodes.
+
+    Callers must unmount via ``_unmount_extra_clients`` (shared-suite finally)
+    so NFSv4 sessions do not leak into later cases.
+    """
     # setup_nfs_cluster creates exports as ``{export}_0`` (e.g. /export_0).
     export_path = nfs_export if nfs_export.endswith("_0") else f"{nfs_export}_0"
+    mounted = []
     for client in clients[1:]:
         client.exec_command(sudo=True, cmd=f"mkdir -p {quote(nfs_mount)}")
         mount_cmd = (
@@ -62,10 +69,27 @@ def _mount_extra_clients(
             f"{nfs_server}:{export_path} {quote(nfs_mount)}"
         )
         client.exec_command(sudo=True, cmd=mount_cmd)
+        mounted.append(client)
         client.exec_command(
             sudo=True,
             cmd=f"touch {quote(nfs_mount)}/perf_client_{client.hostname}",
         )
+    return mounted
+
+
+def _unmount_extra_clients(mounted_clients, nfs_mount):
+    """Best-effort unmount of mounts created by ``_mount_extra_clients``."""
+    for client in mounted_clients or []:
+        try:
+            Unmount(client).unmount(nfs_mount)
+            log.info("Unmounted perf mount %s on %s", nfs_mount, client.hostname)
+        except Exception as exc:
+            log.warning(
+                "Unmount perf mount %s on %s failed: %s",
+                nfs_mount,
+                client.hostname,
+                exc,
+            )
 
 
 def run(ceph_cluster, **kw):
@@ -104,6 +128,8 @@ def run(ceph_cluster, **kw):
     installer = installers[0] if installers else None
     # Temp ceph exports created by export_ops_perf (cleaned when shared suite keeps NFS).
     temp_export_paths = []
+    # Extra client mounts from stats/show_clients ops (must unmount in finally).
+    extra_mounted = []
 
     try:
         install_grpcurl(client)
@@ -147,7 +173,7 @@ def run(ceph_cluster, **kw):
                 )
 
         elif operation == "stats_collection_vs_io":
-            _mount_extra_clients(
+            extra_mounted = _mount_extra_clients(
                 clients, nfs_server, nfs_mount, nfs_export, nfs_version, nfs_port
             )
             latencies = []
@@ -172,7 +198,7 @@ def run(ceph_cluster, **kw):
 
         elif operation == "show_clients_at_scale":
             num_clients = min(len(clients), int(config.get("clients", 3)))
-            _mount_extra_clients(
+            extra_mounted = _mount_extra_clients(
                 clients[:num_clients],
                 nfs_server,
                 nfs_mount,
@@ -203,6 +229,7 @@ def run(ceph_cluster, **kw):
         elif operation == "export_ops_perf":
             # Measure ShowExports + RemoveExport using temporary ceph-created exports.
             latencies = []
+            remove_samples = 0
             loops = int(config.get("export_loops", min(samples, 5)))
             for i in range(loops):
                 exp_path = f"{nfs_export}_grpc_perf_{i}"
@@ -231,17 +258,16 @@ def run(ceph_cluster, **kw):
                         export_id = first_export_id([entry])
                         break
                 if export_id is None:
-                    log.warning(
-                        "Could not match export %s in ShowExports; "
-                        "leaving for finally cleanup",
-                        exp_path,
+                    raise OperationFailedError(
+                        f"Could not match export {exp_path} in ShowExports; "
+                        "RemoveExport was not exercised"
                     )
-                    continue
                 ms_rm, (ok, raw_rm) = _timed_call(
                     remove_export, client, target, export_id, **kw_tls
                 )
                 if ok:
                     latencies.append(ms_rm)
+                    remove_samples += 1
                     # gRPC remove succeeded; still delete ceph export object.
                     try:
                         Ceph(client).nfs.export.delete(nfs_name, exp_path)
@@ -254,17 +280,23 @@ def run(ceph_cluster, **kw):
                             exc,
                         )
                 else:
-                    log.warning(
-                        "RemoveExport(%s) for %s failed: %s; "
-                        "leaving for finally cleanup",
-                        export_id,
-                        exp_path,
-                        raw_rm,
+                    raise OperationFailedError(
+                        f"RemoveExport({export_id}) for {exp_path} failed: {raw_rm}"
                     )
             if not latencies:
                 raise OperationFailedError("No export op latency samples collected")
+            if remove_samples < 1:
+                raise OperationFailedError(
+                    "export_ops_perf collected ShowExports samples but no "
+                    "successful RemoveExport timings"
+                )
             p99 = _percentile(latencies, 99)
-            log.info("Export ops perf p99=%.1fms (n=%s)", p99, len(latencies))
+            log.info(
+                "Export ops perf p99=%.1fms (n=%s remove_n=%s)",
+                p99,
+                len(latencies),
+                remove_samples,
+            )
             if p99 > p99_max_ms:
                 raise OperationFailedError(
                     f"Export ops p99 {p99:.1f}ms exceeds {p99_max_ms}ms"
@@ -287,6 +319,7 @@ def run(ceph_cluster, **kw):
         return 1
     finally:
         try:
+            _unmount_extra_clients(extra_mounted, nfs_mount)
             # Shared suite keeps the NFS cluster — delete only temp exports we created.
             if (not cleanup_nfs) and temp_export_paths:
                 for path in list(temp_export_paths):
