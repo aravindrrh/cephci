@@ -73,8 +73,58 @@ GRACE_EVENT_OPS = {
 }
 
 
+def _is_transient_grpc_error(raw):
+    """True for short-lived gRPC transport drops (ReReadConfig EOF, etc.)."""
+    text = (raw or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "unavailable",
+            "error reading from server: eof",
+            "connection reset",
+            "transport is closing",
+        )
+    )
+
+
+def _probe_export_writable(client, mount_point, attempts=5, sleep_s=2):
+    """
+    Return True when *mount_point* accepts a write.
+
+    Retries cover client-side cache / remount lag after Access_Type RO→RW
+    (UpdateExport). Exhaustion must still fail the caller — this is not a
+    substitute for proving the server restored RW.
+    """
+    probe = f"{mount_point}/grpc_rw_probe"
+    for attempt in range(1, attempts + 1):
+        out, _ = client.exec_command(
+            sudo=True,
+            cmd=f"touch {quote(probe)} 2>/dev/null; echo __EC:$?",
+            check_ec=False,
+        )
+        if "__EC:0" in (out or ""):
+            client.exec_command(
+                sudo=True, cmd=f"rm -f {quote(probe)}", check_ec=False
+            )
+            return True
+        log.info(
+            "Writable probe failed on %s attempt %s/%s: %s",
+            mount_point,
+            attempt,
+            attempts,
+            (out or "").strip(),
+        )
+        sleep(sleep_s)
+    return False
+
+
 def _setup_additional_mounts(clients, nfs_server, nfs_export, nfs_mount, version, port):
-    """Mount export on clients[1:] and return (client, mount_point) pairs."""
+    """Mount export on clients[1:] and return (client, mount_point) pairs.
+
+    Append to *mount_points* before the writable probe so ``finally`` still
+    unmounts if the probe fails (avoids leaked NFSv4 sessions that make
+    RemoveClient return ``in use (busy)``).
+    """
     mount_points = []
     for i, client in enumerate(clients[1:], start=1):
         mount_point = f"{nfs_mount}_{i}"
@@ -91,8 +141,15 @@ def _setup_additional_mounts(clients, nfs_server, nfs_export, nfs_mount, version
         except Exception as exc:
             log.error("Failed to mount NFS on %s: %s", client.hostname, exc)
             continue
-        client.exec_command(sudo=True, cmd=f"touch {mount_point}/grpc_admin_test_{i}")
         mount_points.append((client, mount_point))
+        if not _probe_export_writable(client, mount_point):
+            _cleanup_additional_mounts([(client, mount_point)])
+            mount_points.pop()
+            raise OperationFailedError(
+                f"Mount {mount_point} on {client.hostname} succeeded but export "
+                "is not writable (Permission denied / post-RO race). Ensure "
+                "UpdateExport restored Access_Type=RW before ClientMgr cases."
+            )
         sleep(2)
     return mount_points
 
@@ -115,6 +172,31 @@ def _cleanup_additional_mounts(mount_points):
             )
         except Exception as exc:
             log.warning("Cleanup error on %s: %s", client.hostname, exc)
+
+
+def _mount_is_active(client, mount_point):
+    """True when *mount_point* appears in the client's mount table."""
+    out, _ = client.exec_command(
+        sudo=True,
+        cmd=f"findmnt -n {quote(mount_point)} 2>/dev/null || true",
+        check_ec=False,
+    )
+    return bool((out or "").strip())
+
+
+def _unmount_nfs_mounts_on_client(client, nfs_mount):
+    """Best-effort unmount primary and numbered additional NFS mounts on *client*."""
+    candidates = [nfs_mount] + [f"{nfs_mount}_{i}" for i in range(1, 8)]
+    for mount_point in candidates:
+        if not _mount_is_active(client, mount_point):
+            continue
+        try:
+            Unmount(client).unmount(mount_point)
+            log.info("Unmounted %s on %s", mount_point, client.hostname)
+        except Exception as exc:
+            log.warning(
+                "Unmount %s on %s failed: %s", mount_point, client.hostname, exc
+            )
 
 
 def _ips_match(left, right):
@@ -232,6 +314,99 @@ def _build_ceph_export_block(
     )
 
 
+def _parse_cephx_key(auth_raw):
+    """Extract the key= value from ``ceph auth get`` output."""
+    for line in (auth_raw or "").splitlines():
+        text = line.strip()
+        if text.startswith("key"):
+            parts = text.split("=", 1)
+            if len(parts) == 2 and parts[1].strip():
+                return parts[1].strip()
+    return None
+
+
+def _resolve_fsal_creds(client, nfs_name, export_path, config):
+    """
+    Resolve CEPH FSAL User_Id / Secret_Access_Key / Path for Add/UpdateExport.
+
+    Prefers suite overrides; otherwise reads ``user_id`` / ``path`` from
+    ``ceph nfs export info`` and the CephX key via ``ceph auth get``.
+    An empty secret causes Ganesha block validation / Permission denied.
+    Path must match a location the CephX caps allow (not always ``/``).
+
+    Returns:
+        tuple: (user_id, secret, cephfs_path)
+    """
+    user_override = config.get("fsal_user_id")
+    secret_override = config.get("fsal_secret_access_key")
+    path_override = config.get("fsal_cephfs_path")
+
+    info = Ceph(client).nfs.export.info(nfs_name, export_path)
+    if isinstance(info, str):
+        try:
+            info = json.loads(info)
+        except json.JSONDecodeError as exc:
+            raise OperationFailedError(
+                f"ceph nfs export info {nfs_name} {export_path} "
+                f"not JSON: {info!r}"
+            ) from exc
+    if not isinstance(info, dict):
+        raise OperationFailedError(
+            f"ceph nfs export info {nfs_name} {export_path} "
+            f"unexpected: {info!r}"
+        )
+    fsal = info.get("fsal") or {}
+    user_id = user_override or fsal.get("user_id")
+    if not user_id:
+        raise OperationFailedError(
+            f"No FSAL user_id for {nfs_name} {export_path}; "
+            "set fsal_user_id or ensure the export exists"
+        )
+    ceph_path = path_override or info.get("path") or "/"
+    if not str(ceph_path).startswith("/"):
+        ceph_path = f"/{ceph_path}"
+
+    if secret_override is not None and str(secret_override).strip():
+        return str(user_id), str(secret_override).strip(), str(ceph_path)
+
+    entity = (
+        str(user_id)
+        if str(user_id).startswith("client.")
+        else f"client.{user_id}"
+    )
+    auth_raw = Ceph(client).auth.get(entity)
+    secret = _parse_cephx_key(auth_raw)
+    if not secret:
+        raise OperationFailedError(
+            f"Could not parse CephX key for {entity} from auth get output"
+        )
+    log.info(
+        "Resolved FSAL creds from live export %s user_id=%s path=%s key_len=%s",
+        export_path,
+        user_id,
+        ceph_path,
+        len(secret),
+    )
+    return str(user_id), secret, str(ceph_path)
+
+
+def _export_expression_for_id(export_id, override=None):
+    """
+    Build AddExport/UpdateExport ``export_expression``.
+
+    Bare ``EXPORT`` fails with ``Failed to find export nodes: Invalid argument``;
+    Ganesha expects a libconfig selector such as ``EXPORT(Export_Id=14)``.
+    """
+    if override:
+        return override
+    if export_id is None:
+        raise OperationFailedError(
+            "export_expression requires Export_Id "
+            "(use EXPORT(Export_Id=<id>) or set export_id)"
+        )
+    return f"EXPORT(Export_Id={int(export_id)})"
+
+
 # nfsAdmin RPCs exercised by dedicated operations (Shutdown intentionally omitted).
 ADMIN_EMPTY_OPS = {
     "purge_gids": "PurgeGids",
@@ -314,6 +489,9 @@ def run(ceph_cluster, **kw):
     extra_export_paths = []
     kw_tls = None
     shared_mode = not cleanup_nfs
+    # Set in finally when shared-suite export cleanup leaves lingering exports.
+    shared_cleanup_failed = False
+    rc = 1
 
     log.info("Running gRPC API operation: %s", operation)
     log.info("Target: %s", target)
@@ -350,21 +528,21 @@ def run(ceph_cluster, **kw):
 
         export_path = f"{nfs_export}_0"
 
+        if operation != "cleanup_shared_nfs":
+            transport = setup_grpc_transport(config, clients, installer, nfs_name)
+            kw_tls = grpc_invoke_kwargs(transport)
+            log.info(
+                "NFS gRPC transport: %s",
+                "mTLS" if transport["use_mtls"] else "plaintext",
+            )
+
         if operation == "cleanup_shared_nfs":
             # Run destroy in-body so PASS/FAIL reflects cleanup success.
             cleanup_cluster(client, nfs_mount, nfs_name, nfs_export, nfs_nodes=nfs_node)
             cleanup_nfs = False  # avoid double-destroy in finally
             log.info("TEST PASSED - gRPC API operation=%s", operation)
-            return 0
-
-        transport = setup_grpc_transport(config, clients, installer, nfs_name)
-        kw_tls = grpc_invoke_kwargs(transport)
-        log.info(
-            "NFS gRPC transport: %s",
-            "mTLS" if transport["use_mtls"] else "plaintext",
-        )
-
-        if operation == "setup_shared_nfs":
+            rc = 0
+        elif operation == "setup_shared_nfs":
             if not verify_grpc_port_listening(nfs_node):
                 raise OperationFailedError(
                     "gRPC port not listening after setup_shared_nfs"
@@ -503,16 +681,13 @@ def run(ceph_cluster, **kw):
 
         elif operation == "add_export":
             filename = config.get("export_config_filename", "grpc_add_export.conf")
-            expression = config.get("export_expression", "EXPORT")
             content = config.get("export_config_content")
             export_id = int(config.get("new_export_id", 77))
             pseudo = config.get("new_export_pseudo", "/grpc_added_export")
             if not content:
-                user_id = config.get(
-                    "fsal_user_id",
-                    f"nfs.{nfs_name}.{fs_name}.{subvolume_group}.0",
+                user_id, secret, ceph_path = _resolve_fsal_creds(
+                    client, nfs_name, export_path, config
                 )
-                secret = config.get("fsal_secret_access_key", "")
                 content = _build_ceph_export_block(
                     export_id=export_id,
                     pseudo=pseudo,
@@ -520,6 +695,7 @@ def run(ceph_cluster, **kw):
                     user_id=user_id,
                     secret=secret,
                     access_type=config.get("access_type", "RW"),
+                    path=ceph_path,
                 )
             # Prefer config override path (already container-visible); else stage
             # into the bind-mounted etc/ganesha directory.
@@ -536,6 +712,10 @@ def run(ceph_cluster, **kw):
             pseudo_match = re.search(r'Pseudo\s*=\s*"([^"]+)"', content or "")
             if pseudo_match:
                 pseudo = pseudo_match.group(1)
+            # IBMCEPH-22737: bare "EXPORT" is Invalid argument; select by Export_Id.
+            expression = _export_expression_for_id(
+                export_id, config.get("export_expression")
+            )
             ok, exports_before, _ = show_exports(client, target, **kw_tls)
             if not ok:
                 raise OperationFailedError("ShowExports before AddExport failed")
@@ -659,7 +839,6 @@ def run(ceph_cluster, **kw):
 
         elif operation == "update_export":
             filename = config.get("export_config_filename", "grpc_update_export.conf")
-            expression = config.get("export_expression", "EXPORT")
             content = config.get("export_config_content")
             export_id = config.get("export_id")
             # Flip access type so the update is observable via mount writes.
@@ -685,12 +864,14 @@ def run(ceph_cluster, **kw):
                     or payload.get("pseudo_path")
                     or config.get("update_pseudo", export_path)
                 )
-                full_path = payload.get("fullPath") or payload.get("full_path") or "/"
-                user_id = config.get(
-                    "fsal_user_id",
-                    f"nfs.{nfs_name}.{fs_name}.{subvolume_group}.0",
+                full_path = payload.get("fullPath") or payload.get("full_path")
+                user_id, secret, ceph_path = _resolve_fsal_creds(
+                    client, nfs_name, export_path, config
                 )
-                secret = config.get("fsal_secret_access_key", "")
+                if not full_path:
+                    full_path = ceph_path
+                elif not str(full_path).startswith("/"):
+                    full_path = f"/{full_path}"
                 content = _build_ceph_export_block(
                     export_id=int(export_id),
                     pseudo=pseudo,
@@ -698,13 +879,22 @@ def run(ceph_cluster, **kw):
                     user_id=user_id,
                     secret=secret,
                     access_type=new_access,
-                    path=full_path if full_path.startswith("/") else f"/{full_path}",
+                    path=full_path,
                 )
+            else:
+                # Suite-supplied block: keep export_id aligned with Export_Id in file.
+                id_match = re.search(r"Export_Id\s*=\s*(\d+)", content or "")
+                if id_match and export_id is None:
+                    export_id = int(id_match.group(1))
             if config.get("export_config_path"):
                 file_path = config["export_config_path"]
                 _write_export_config(nfs_node, file_path, content)
             else:
                 file_path = _stage_export_config(nfs_node, nfs_name, filename, content)
+            # IBMCEPH-22737: use EXPORT(Export_Id=<id>), not bare EXPORT.
+            expression = _export_expression_for_id(
+                export_id, config.get("export_expression")
+            )
             ok, raw = update_export(client, target, file_path, expression, **kw_tls)
             if not ok:
                 raise OperationFailedError(f"UpdateExport failed: {raw}")
@@ -772,17 +962,19 @@ def run(ceph_cluster, **kw):
                 )
                 if not str(restore_full).startswith("/"):
                     restore_full = f"/{restore_full}"
+                restore_user, restore_secret, restore_ceph_path = _resolve_fsal_creds(
+                    client, nfs_name, export_path, config
+                )
+                if restore_full in ("", "/"):
+                    restore_full = restore_ceph_path
                 restore = _build_ceph_export_block(
                     export_id=int(export_id),
                     pseudo=payload.get("pseudoPath")
                     or payload.get("pseudo_path")
                     or export_path,
                     fs_name=fs_name,
-                    user_id=config.get(
-                        "fsal_user_id",
-                        f"nfs.{nfs_name}.{fs_name}.{subvolume_group}.0",
-                    ),
-                    secret=config.get("fsal_secret_access_key", ""),
+                    user_id=restore_user,
+                    secret=restore_secret,
                     access_type="RW",
                     path=restore_full,
                 )
@@ -805,7 +997,7 @@ def run(ceph_cluster, **kw):
                     )
                 else:
                     log.info("Restored Access_Type=RW on export_id=%s", export_id)
-                    sleep(2)
+                    sleep(int(config.get("restore_rw_settle_sleep", 3)))
                     if shared_mode and not _remount_nfs_export(
                         client,
                         nfs_server,
@@ -817,6 +1009,19 @@ def run(ceph_cluster, **kw):
                         raise OperationFailedError(
                             f"Remount {nfs_mount} after restoring RW failed"
                         )
+                    # Prove RW for later shared-suite mounts (ClientMgr touch).
+                    if shared_mode and config.get("verify_rw_after_restore", True):
+                        if not _probe_export_writable(
+                            client,
+                            nfs_mount,
+                            attempts=int(config.get("rw_probe_attempts", 5)),
+                            sleep_s=int(config.get("rw_probe_sleep", 2)),
+                        ):
+                            raise OperationFailedError(
+                                f"Access_Type=RW restore reported success but "
+                                f"{nfs_mount} still not writable"
+                            )
+                        log.info("Verified writable mount after RW restore: %s", nfs_mount)
 
         # ---- ClientMgr -----------------------------------------------------
         elif operation == "show_clients_mgr":
@@ -849,13 +1054,39 @@ def run(ceph_cluster, **kw):
 
         elif operation == "remove_client":
             ipaddr = config.get("client_ip", clients[-1].ip_address)
-            # Ensure entry exists then remove.
-            ok, raw = add_client(client, target, ipaddr, **kw_tls)
-            if not ok:
-                raise OperationFailedError(
-                    f"AddClient({ipaddr}) before RemoveClient failed: {raw}"
+            # Drop NFS sessions on that IP first — RemoveClient returns
+            # "in use (busy)" while the client still holds a mount.
+            for node in clients:
+                if _ips_match(ipaddr, node.ip_address):
+                    _unmount_nfs_mounts_on_client(node, nfs_mount)
+            sleep(int(config.get("remove_client_settle_sleep", 3)))
+            # Default prep_add_client=true covers Add→Remove only. Set
+            # prep_add_client=false to remove a pre-existing ClientMgr entry.
+            if config.get("prep_add_client", True):
+                ok, raw = add_client(client, target, ipaddr, **kw_tls)
+                if not ok:
+                    raise OperationFailedError(
+                        f"AddClient({ipaddr}) before RemoveClient failed: {raw}"
+                    )
+            attempts = int(config.get("remove_client_retries", 4))
+            ok, raw = False, ""
+            for attempt in range(1, attempts + 1):
+                ok, raw = remove_client(client, target, ipaddr, **kw_tls)
+                if ok:
+                    break
+                busy = "busy" in (raw or "").lower() or "in use" in (raw or "").lower()
+                if not busy or attempt >= attempts:
+                    break
+                log.info(
+                    "RemoveClient(%s) busy attempt %s/%s; unmount and retry",
+                    ipaddr,
+                    attempt,
+                    attempts,
                 )
-            ok, raw = remove_client(client, target, ipaddr, **kw_tls)
+                for node in clients:
+                    if _ips_match(ipaddr, node.ip_address):
+                        _unmount_nfs_mounts_on_client(node, nfs_mount)
+                sleep(int(config.get("remove_client_retry_sleep", 3)))
             if not ok:
                 raise OperationFailedError(f"RemoveClient({ipaddr}) failed: {raw}")
 
@@ -917,7 +1148,25 @@ def run(ceph_cluster, **kw):
         # ---- nfsAdmin / IdMapper -------------------------------------------
         elif operation in ADMIN_EMPTY_OPS:
             rpc_name = ADMIN_EMPTY_OPS[operation]
-            ok, raw = admin_rpc(client, target, rpc_name, **kw_tls)
+            # ReReadConfig can briefly drop the gRPC stream (Unavailable/EOF).
+            default_retries = 3 if operation == "reread_config" else 1
+            attempts = int(config.get("admin_rpc_retries", default_retries))
+            ok, raw = False, ""
+            for attempt in range(1, attempts + 1):
+                ok, raw = admin_rpc(client, target, rpc_name, **kw_tls)
+                if ok:
+                    break
+                if attempt < attempts and _is_transient_grpc_error(raw):
+                    log.info(
+                        "nfsAdmin.%s transient failure attempt %s/%s: %s",
+                        rpc_name,
+                        attempt,
+                        attempts,
+                        raw,
+                    )
+                    sleep(attempt * 2)
+                    continue
+                break
             if not ok:
                 raise OperationFailedError(f"nfsAdmin.{rpc_name} failed: {raw}")
 
@@ -1047,7 +1296,11 @@ def run(ceph_cluster, **kw):
                 raise OperationFailedError(
                     f"ShowClusterMembers after set failed: {raw}"
                 )
-            missing = [m for m in members if m not in shown]
+            missing = [
+                m
+                for m in members
+                if not any(_ips_match(m, shown_ip) for shown_ip in shown)
+            ]
             if missing:
                 raise OperationFailedError(
                     f"SetClusterMembers did not stick; missing={missing} "
@@ -1065,16 +1318,23 @@ def run(ceph_cluster, **kw):
                     raise OperationFailedError(f"GetClientIds failed: {raw}")
                 if not client_ids:
                     if config.get("skip_if_no_client_id", True):
+                        # Skip is intentional (rc=-1); do not treat as PASS.
                         log.info("SKIP: fake_recall — no NFS client IDs available yet")
-                        return -1
+                        rc = -1
+                        client_id = None
+                    else:
+                        raise OperationFailedError(
+                            "FakeRecall requires a client_id and none were found"
+                        )
+                else:
+                    client_id = client_ids[0]
+            if client_id is not None:
+                ok, raw = fake_recall(client, target, client_id, **kw_tls)
+                if not ok:
                     raise OperationFailedError(
-                        "FakeRecall requires a client_id and none were found"
+                        f"FakeRecall({client_id}) failed: {raw}"
                     )
-                client_id = client_ids[0]
-            ok, raw = fake_recall(client, target, client_id, **kw_tls)
-            if not ok:
-                raise OperationFailedError(f"FakeRecall({client_id}) failed: {raw}")
-            log.info("FakeRecall client_id=%s succeeded", client_id)
+                log.info("FakeRecall client_id=%s succeeded", client_id)
 
         elif operation == "cache_mgr_smoke":
             # Populate idmapper cache (replaces legacy ShowIdMapperService).
@@ -1144,18 +1404,24 @@ def run(ceph_cluster, **kw):
         else:
             raise ConfigError(f"Unknown operation: {operation}")
 
-        log.info("TEST PASSED - gRPC API operation=%s target=%s", operation, target)
-        return 0
+        if rc == -1:
+            pass  # intentional skip (e.g. fake_recall with no client ids)
+        elif operation != "cleanup_shared_nfs":
+            log.info(
+                "TEST PASSED - gRPC API operation=%s target=%s", operation, target
+            )
+            rc = 0
+        # cleanup_shared_nfs already set rc = 0 above
 
     except (ConfigError, OperationFailedError) as exc:
         log.error("gRPC API test failed: %s", exc)
-        return 1
+        rc = 1
     except Exception as exc:
         log.error("gRPC API test failed with unexpected error: %s", exc)
         import traceback
 
         log.error(traceback.format_exc())
-        return 1
+        rc = 1
     finally:
         try:
             _cleanup_additional_mounts(additional_mounts)
@@ -1169,6 +1435,7 @@ def run(ceph_cluster, **kw):
                             config, clients, installer, nfs_name
                         )
                         kw_tls_cleanup = grpc_invoke_kwargs(transport)
+                    tracked_ids = [int(eid) for eid in list(extra_export_ids)]
                     for eid in list(extra_export_ids):
                         ok_rm, raw_rm = remove_export(
                             client, target, eid, **kw_tls_cleanup
@@ -1187,8 +1454,40 @@ def run(ceph_cluster, **kw):
                             )
                     for path in list(extra_export_paths):
                         _delete_ceph_nfs_export(client, nfs_name, path)
+                    # Shared suite: leftover exports poison later cases — fail hard.
+                    if shared_mode and tracked_ids:
+                        ok_s, exports_left, raw_s = show_exports(
+                            client, target, **kw_tls_cleanup
+                        )
+                        if not ok_s:
+                            shared_cleanup_failed = True
+                            log.error(
+                                "ShowExports after extra-export cleanup failed: %s",
+                                raw_s,
+                            )
+                        else:
+                            left_ids = {
+                                int(i)
+                                for i in (
+                                    e.get("exportId", e.get("export_id"))
+                                    for e in exports_left
+                                )
+                                if i is not None
+                            }
+                            lingering = [i for i in tracked_ids if i in left_ids]
+                            if lingering:
+                                shared_cleanup_failed = True
+                                log.error(
+                                    "Shared-suite export cleanup incomplete; "
+                                    "still present export_ids=%s",
+                                    lingering,
+                                )
                 except Exception as exc:
-                    log.warning("Extra-export cleanup error (non-fatal): %s", exc)
+                    if shared_mode:
+                        shared_cleanup_failed = True
+                        log.error("Shared-suite extra-export cleanup failed: %s", exc)
+                    else:
+                        log.warning("Extra-export cleanup error (non-fatal): %s", exc)
             try:
                 nfs_log_parser(client=client, nfs_node=nfs_nodes, nfs_name=nfs_name)
             except Exception as exc:
@@ -1199,3 +1498,10 @@ def run(ceph_cluster, **kw):
                 )
         except Exception as exc:
             log.warning("Cleanup error (non-fatal): %s", exc)
+        if shared_cleanup_failed and rc == 0:
+            log.error(
+                "Marking test FAILED: shared-suite export cleanup left lingering exports"
+            )
+            rc = 1
+
+    return rc
