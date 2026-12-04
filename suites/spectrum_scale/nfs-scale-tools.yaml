@@ -24,6 +24,18 @@ tests:
         scale_installer_source: nfs_share
         # scale_nfs_share_path: optional; defaults to Daily/latest under /mnt/gpfs_builds
   - test:
+      name: showmount NULL client str
+      module: showmount_issue_379269.py
+      desc: Unresolved hostname client must not crash Ganesha on showmount -e
+      comments: RTC 379269
+      abort-on-fail: false
+      timeout: 3600
+      config:
+        skip_deployment: true
+        clients: 1
+        nfs_export: /ibm/scale_volume/hostname-dir
+        bad_client: no-such-host.invalid
+  - test:
       name: Lock test
       module: upstream_nfs_lock_test.py
       desc: nfstest_lock on Scale export

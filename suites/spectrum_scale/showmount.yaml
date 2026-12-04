@@ -1,0 +1,13 @@
+tests:
+  - test:
+      name: showmount NULL client str
+      module: showmount_issue_379269.py
+      desc: Unresolved hostname client must not crash Ganesha on showmount -e
+      comments: RTC 379269
+      abort-on-fail: false
+      timeout: 3600
+      config:
+        skip_deployment: true
+        clients: 1
+        nfs_export: /ibm/scale_volume/hostname-dir
+        bad_client: no-such-host.invalid
