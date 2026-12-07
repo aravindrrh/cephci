@@ -27,9 +27,9 @@ DEFAULT_NSD_FILE = "/home/nsd1_scale_filedisk"
 DEFAULT_NSD_SIZE_MB = 8192
 # fstab-mounted build share on the installer node (node0).
 DEFAULT_SCALE_NFS_INSTALLER = (
-    "/mnt/gpfs_builds/u/images/SPECTRUM_SCALE/6.0.2/Spectrum_Scale_Product/"
-    "GA_Distribution/SE_Packages/Daily/latest/x86_64/"
-    "Storage_Scale_Developer-6.0.2.0-x86_64-Linux-install"
+    "/mnt/gpfs_builds/u/images/SPECTRUM_SCALE/6.0.3/Spectrum_Scale_Product/"
+    "GA_Distribution/SE_Packages/Daily/2026_12_04.16:24:26/x86_64/"
+    "Storage_Scale_Developer-6.0.3.0-x86_64-Linux-install"
 )
 # Written when deploy reuses an existing Scale cluster (same VERSION_TO_USE).
 SCALE_REUSE_MARKER = "/root/.cephci_scale_reuse"
@@ -43,7 +43,7 @@ SCALE_PREREQ_PACKAGES = (
 
 # Product version like 5.2.3 or 5.2.3.1 inside zip names / RPM versions.
 _VERSION_RE = re.compile(r"(\d+\.\d+(?:\.\d+){0,3})")
-# Release directory in gpfs_builds paths, e.g. .../SPECTRUM_SCALE/6.0.2/...
+# Release directory in gpfs_builds paths, e.g. .../SPECTRUM_SCALE/6.0.3/...
 _PATH_RELEASE_RE = re.compile(r"/SPECTRUM_SCALE/(\d+\.\d+\.\d+)(?:/|$)")
 
 
@@ -135,9 +135,9 @@ def scale_versions_equal(left, right):
 
 def scale_product_release(value, path_hint=None, config=None):
     """
-    Return major.minor.maintenance (e.g. ``6.0.2``) for reuse decisions.
+    Return major.minor.maintenance (e.g. ``6.0.3``) for reuse decisions.
 
-    Daily builds may differ in the fourth segment (``6.0.2.0`` vs ``6.0.2.5``);
+    Daily builds may differ in the fourth segment (``6.0.3.0`` vs ``6.0.3.5``);
     compare at product-release level so the cluster is reused within a release.
 
     Resolution order:
@@ -320,7 +320,7 @@ def should_reuse_existing_scale(ceph_cluster, config=None):
 
     Config:
       force_scale_redeploy: if true, never reuse
-      scale_product_release: optional override (e.g. ``6.0.2``) for reuse compare
+      scale_product_release: optional override (e.g. ``6.0.3``) for reuse compare
     """
     conf = config or {}
     if conf.get("force_scale_redeploy"):

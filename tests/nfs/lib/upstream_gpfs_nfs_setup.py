@@ -167,7 +167,7 @@ def deploy_gpfs_scale(ceph_cluster, config=None):
         scale_product_release: see scale_deploy.py
         use_ci_tests_script: if true, fall back to legacy shell script path
 
-    When the Scale product release (e.g. 6.0.2) matches the installed release,
+    When the Scale product release (e.g. 6.0.3) matches the installed release,
     Scale install is skipped and a Ganesha-only cleanup runs before rebuilding Ganesha.
     If the version changed (or Scale residue is present), a full Scale wipe
     runs first, then Scale install.

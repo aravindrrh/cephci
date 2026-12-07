@@ -22,7 +22,8 @@ tests:
         clients: 2
         nfs_export: /ibm/scale_volume/export1
         scale_installer_source: nfs_share
-        # scale_nfs_share_path: optional; defaults to Daily/latest under /mnt/gpfs_builds
+        # scale_nfs_share_path: optional; defaults to the 6.0.3 daily installer
+        # under /mnt/gpfs_builds (see DEFAULT_SCALE_NFS_INSTALLER)
   - test:
       name: showmount NULL client str
       module: showmount_issue_379269.py
