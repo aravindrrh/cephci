@@ -609,6 +609,7 @@ def deploy_spectrum_scale(ceph_cluster, config=None):
     ss("spectrumscale enable nfs")
     # ss("spectrumscale enable smb")
     # ss("spectrumscale callhome disable")
+    ss("spectrumscale callhome generate_signature -n IBMTEST")
     ss("spectrumscale config perfmon -r off")
     ss("spectrumscale node list")
 
